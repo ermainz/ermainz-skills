@@ -51,6 +51,8 @@ Skills must not assume a particular agent or harness:
 - When a capability may be missing (subagents, web access, a todo list), give a fallback.
 - Scripts in `scripts/` should be self-contained, document their dependencies, and print clear errors.
 
+Exception: the role skills (`picard`, `riker`, `geordi`, `obrien`, `worf`, `worfv2`) are intentionally tied to specific agents, models, Herdr, and Claude Code's `/security-review`, and they link to each other. Keep those specifics; don't make them agent-agnostic unless asked.
+
 ## Adding a skill
 
 1. Create `skills/<skill-name>/SKILL.md` (or run `npx skills init <skill-name>` inside `skills/`).
