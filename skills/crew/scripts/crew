@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# crew: launch, hand off to, list, and close crew agents, each in its own Herdr tab.
+#
+# Usage:
+#   crew launch <role> <name> (--prompt TEXT | --prompt-file FILE) [options] [-- <agent-args...>]
+#   crew handoff <name>     Send the saved handoff after a blocked start (exit 3) is cleared
+#   crew close <name> [--remove-worktree] [--force]
+#   crew list
+#
+# Roles: picard riker geordi obrien worf q
+# Names: <role>-<slug>, lowercase a-z 0-9 and single hyphens, at most 32 characters.
+#
+# Launch options:
+#   --cwd DIR            Working directory, or the repository to branch from (default: current directory)
+#   --worktree           Create a new git worktree for the agent (default for riker)
+#   --no-worktree        Start in --cwd as is (default for every role except riker)
+#   --branch NAME        New worktree branch (default: <role>/<slug>)
+#   --base REF           New worktree base (default: origin/HEAD after a fetch, else HEAD)
+#   --worktree-path DIR  New worktree location (default: <repo-parent>/<repo>-worktrees/<name>)
+#   --kind KIND          Herdr agent kind (claude, codex, ...); required for q
+#   --model MODEL        Model ID (claude and codex kinds only)
+#   --effort LEVEL       Reasoning effort (claude and codex kinds only)
+#   --prompt TEXT        Handoff text for the new agent
+#   --prompt-file FILE   Read the handoff text from FILE
+#   -- <agent-args...>   Extra arguments passed to the agent CLI
+#
+# Close options:
+#   --remove-worktree    Also remove the agent's worktree (git refuses if it has uncommitted changes)
+#   --force              Close even if the caller is not the opener or the agent is working.
+#                        Use only when the user explicitly asks.
+#
+# Exit codes: 0 ok, 1 error, 2 usage, 3 launched but blocked at startup (ask the user to review the tab).
+# Requires: bash, herdr (run inside a Herdr pane, HERDR_ENV=1), jq, git (for worktrees).
+# State: ${CREW_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/crew}/<name>.json (+ <name>.handoff while pending).
+# END-USAGE
+
+set -euo pipefail
+
+STATE_DIR="${CREW_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/crew}"
+ROLES="picard riker geordi obrien worf q"
+
+die() { echo "crew: $*" >&2; exit 1; }
+warn() { echo "crew: warning: $*" >&2; }
+usage() { sed -n '2,/^# END-USAGE/p' "$0" | sed -e '/^# END-USAGE/d' -e 's/^# \{0,1\}//'; }
+
+require_env() {
+  [ "${HERDR_ENV:-}" = 1 ] || die "not running inside a Herdr pane (HERDR_ENV is not 1); give the user the handoff instead"
+  command -v herdr >/dev/null || die "herdr not found in PATH"
+  command -v jq >/dev/null || die "jq not found in PATH"
+  [ -n "${HERDR_PANE_ID:-}" ] && [ -n "${HERDR_WORKSPACE_ID:-}" ] || die "HERDR_PANE_ID/HERDR_WORKSPACE_ID are not set"
+}
+
+# Role defaults: kind model effort [extra-args...]. The single source of crew model defaults.
+role_defaults() {
+  case "$1" in
+    picard) echo "codex gpt-6-astra high" ;;
+    riker)  echo "claude claude-opus-5-5 high" ;;
+    geordi) echo "claude claude-sonnet-5-5 high" ;;
+    obrien) echo "codex gpt-6.1-sol high --approve-for-me" ;;
+    worf) echo "claude claude-sonnet-5-5 high" ;;
+    q)      echo "" ;;
+  esac
+}
+
+agent_live() { herdr agent get "$1" >/dev/null 2>&1; }
+tab_live() { herdr tab get "$1" >/dev/null 2>&1; }
+
+load_record() {
+  local record="$STATE_DIR/$1.json"
+  [ -f "$record" ] || die "no crew record for '$1'; it was not launched with crew, so leave it to whoever opened it"
+  echo "$record"
+}
+
+check_opener() {
+  local record="$1" force="$2" opener
+  opener="$(jq -r '.opened_by_pane' "$record")"
+  if [ "$opener" != "$HERDR_PANE_ID" ] && [ "$force" != 1 ]; then
+    die "'$(jq -r .name "$record")' was opened by $(jq -r 'if .opened_by_name == "" then "pane " + .opened_by_pane else .opened_by_name + " (pane " + .opened_by_pane + ")" end' "$record"); only its opener manages it"
+  fi
+}
+
+send_handoff() {
+  local file="$STATE_DIR/$1.handoff"
+  [ -f "$file" ] || die "no pending handoff for '$1'"
+  # Confirm the turn started. Right after startup the text can land in the input without submitting;
+  # in that case press Enter once rather than resending (a resend would duplicate the handoff).
+  if ! herdr agent prompt "$1" "$(cat "$file")" --wait --until working --until blocked --timeout 30000 >/dev/null 2>&1; then
+    herdr agent send-keys "$1" enter >/dev/null 2>&1 || return 1
+    herdr agent wait "$1" --until working --until blocked --timeout 15000 >/dev/null 2>&1 || return 1
+  fi
+  rm -f "$file"
+}
+
+cmd_launch() {
+  [ $# -ge 2 ] || { usage; exit 2; }
+  local role="$1" name="$2"; shift 2
+
+  case " $ROLES " in *" $role "*) ;; *) die "unknown role '$role' (expected one of: $ROLES)" ;; esac
+  [ ${#name} -le 32 ] || die "name '$name' is longer than 32 characters"
+  printf '%s' "$name" | grep -Eq "^${role}-[a-z0-9]+(-[a-z0-9]+)*$" \
+    || die "name '$name' must look like ${role}-<slug> (lowercase letters, digits, single hyphens)"
+  local slug="${name#"${role}"-}"
+
+  local cwd="$PWD" worktree="" branch="" base="" wt_path="" kind="" model="" effort="" prompt="" prompt_file=""
+  local -a extra=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cwd) cwd="$2"; shift 2 ;;
+      --worktree) worktree=1; shift ;;
+      --no-worktree) worktree=0; shift ;;
+      --branch) branch="$2"; shift 2 ;;
+      --base) base="$2"; shift 2 ;;
+      --worktree-path) wt_path="$2"; shift 2 ;;
+      --kind) kind="$2"; shift 2 ;;
+      --model) model="$2"; shift 2 ;;
+      --effort) effort="$2"; shift 2 ;;
+      --prompt) prompt="$2"; shift 2 ;;
+      --prompt-file) prompt_file="$2"; shift 2 ;;
+      --) shift; extra=("$@"); break ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
+
+  require_env
+
+  if [ -n "$prompt_file" ]; then
+    [ -r "$prompt_file" ] || die "cannot read prompt file '$prompt_file'"
+    prompt="$(cat "$prompt_file")"
+  fi
+  [ -n "$prompt" ] || die "a handoff is required (--prompt or --prompt-file)"
+  [ -d "$cwd" ] || die "directory '$cwd' does not exist"
+  cwd="$(cd "$cwd" && pwd -P)"
+
+  # Role defaults, then overrides. A different kind does not inherit the role's kind-specific defaults.
+  local d_kind="" d_model="" d_effort="" d_rest=""
+  read -r d_kind d_model d_effort d_rest <<<"$(role_defaults "$role")" || true
+  local -a d_extra=()
+  [ -n "$d_rest" ] && read -r -a d_extra <<<"$d_rest"
+  if [ -z "$kind" ] || [ "$kind" = "$d_kind" ]; then
+    kind="$d_kind"
+    [ -n "$model" ] || model="$d_model"
+    [ -n "$effort" ] || effort="$d_effort"
+  else
+    d_extra=()
+  fi
+  [ -n "$kind" ] || die "role '$role' has no default agent; pass --kind (and --model/--effort or native agent args)"
+
+  local -a agent_args=()
+  case "$kind" in
+    claude)
+      [ -n "$model" ] && agent_args+=(--model "$model")
+      [ -n "$effort" ] && agent_args+=(--effort "$effort")
+      agent_args+=(-n "$name") ;;
+    codex)
+      [ -n "$model" ] && agent_args+=(-m "$model")
+      [ -n "$effort" ] && agent_args+=(-c "model_reasoning_effort=\"$effort\"") ;;
+    *)
+      [ -z "$model$effort" ] || die "--model/--effort are only mapped for claude and codex; pass native flags after --" ;;
+  esac
+  agent_args+=(${d_extra[@]+"${d_extra[@]}"} ${extra[@]+"${extra[@]}"})
+
+  # Refuse duplicate live names; replace stale records.
+  agent_live "$name" && die "an agent named '$name' is already live; pick another slug"
+  mkdir -p "$STATE_DIR"
+  local record="$STATE_DIR/$name.json"
+  if [ -f "$record" ]; then
+    tab_live "$(jq -r '.tab_id' "$record")" && die "'$name' is recorded in a live tab; close it first (crew close $name)"
+    warn "replacing stale record for '$name'"
+  fi
+
+  # Worktree: riker defaults to a new one; other roles only when asked.
+  if [ -z "$worktree" ]; then
+    if [ "$role" = riker ]; then worktree=1; else worktree=0; fi
+  fi
+  local repo=""
+  if [ "$worktree" = 1 ]; then
+    command -v git >/dev/null || die "git not found in PATH"
+    repo="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || die "'$cwd' is not inside a git repository"
+    [ -n "$branch" ] || branch="$role/$slug"
+    git -C "$repo" show-ref --verify --quiet "refs/heads/$branch" \
+      && die "branch '$branch' already exists; pass --branch, or reuse its worktree with --no-worktree --cwd <path>"
+    if [ -z "$base" ]; then
+      if git -C "$repo" rev-parse --verify --quiet origin/HEAD >/dev/null; then
+        git -C "$repo" fetch --quiet origin || warn "git fetch origin failed; using the local origin/HEAD"
+        base="origin/HEAD"
+      else
+        base="HEAD"
+      fi
+    fi
+    local base_sha
+    base_sha="$(git -C "$repo" rev-parse --verify --quiet "$base^{commit}")" || die "base '$base' is not a commit"
+    [ -n "$wt_path" ] || wt_path="$(dirname "$repo")/$(basename "$repo")-worktrees/$name"
+    [ -e "$wt_path" ] && die "worktree path '$wt_path' already exists"
+    mkdir -p "$(dirname "$wt_path")"
+    git -C "$repo" worktree add --quiet -b "$branch" "$wt_path" "$base_sha" || die "git worktree add failed"
+    wt_path="$(cd "$wt_path" && pwd -P)"
+    cwd="$wt_path"
+  fi
+
+  # Opener identity.
+  local opener_pane="$HERDR_PANE_ID" opener_name
+  opener_name="$(herdr agent get "$opener_pane" 2>/dev/null | jq -r '.result.agent.name // empty' || true)"
+  local opener_label="${opener_name:-the agent or user in Herdr pane $opener_pane}"
+
+  # First prompt: role, identity, reporting line, worktree, then the handoff. Saved so a blocked start can send it later.
+  local intro
+  if [ "$role" = q ]; then
+    intro="You are $name, a Q agent with no role skill; follow the instructions below."
+  else
+    intro="Use the $role skill. You are $name."
+  fi
+  intro="$intro You were opened by $opener_label; report to them through Herdr (herdr agent prompt ${opener_name:-$opener_pane} \"...\"). They close your tab when you are done; do not close it yourself."
+  [ -n "$wt_path" ] && intro="$intro Your worktree is $wt_path on branch $branch, created from $base."
+  printf '%s\n\n%s\n' "$intro" "$prompt" >"$STATE_DIR/$name.handoff"
+
+  # New tab in the caller's workspace, without taking focus.
+  local tab_json tab_id pane_id
+  tab_json="$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$cwd" --label "$name" --no-focus)" \
+    || die "herdr tab create failed${wt_path:+ (worktree left at $wt_path)}"
+  tab_id="$(jq -r '.result.tab.tab_id' <<<"$tab_json")"
+  pane_id="$(jq -r '.result.root_pane.pane_id' <<<"$tab_json")"
+
+  # A new tab's shell needs a moment before it can host an agent.
+  local out code tries=0
+  while :; do
+    if out="$(herdr agent start "$name" --kind "$kind" --pane "$pane_id" --timeout 60000 -- ${agent_args[@]+"${agent_args[@]}"} 2>&1)"; then
+      code=ok; break
+    fi
+    code="$(jq -r '.error.code // empty' <<<"$out" 2>/dev/null || true)"
+    if [ "$code" = agent_pane_busy ] && [ $tries -lt 40 ]; then
+      tries=$((tries + 1)); sleep 0.5
+    else
+      break
+    fi
+  done
+  if [ "$code" != ok ] && [ "$code" != agent_not_ready ]; then
+    herdr tab close "$tab_id" >/dev/null 2>&1 || true
+    rm -f "$STATE_DIR/$name.handoff"
+    die "herdr agent start failed: $out (closed tab $tab_id${wt_path:+; worktree left at $wt_path})"
+  fi
+
+  jq -n \
+    --arg name "$name" --arg role "$role" --arg kind "$kind" --arg model "$model" --arg effort "$effort" \
+    --arg workspace_id "$HERDR_WORKSPACE_ID" --arg tab_id "$tab_id" --arg pane_id "$pane_id" --arg cwd "$cwd" \
+    --arg repo "$repo" --arg worktree_path "$wt_path" --arg branch "$branch" --arg base "$base" \
+    --arg opened_by_pane "$opener_pane" --arg opened_by_name "$opener_name" \
+    --arg opened_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{name:$name, role:$role, kind:$kind, model:$model, effort:$effort, workspace_id:$workspace_id,
+      tab_id:$tab_id, pane_id:$pane_id, cwd:$cwd, repo:$repo, worktree_path:$worktree_path,
+      branch:$branch, base:$base, opened_by_pane:$opened_by_pane, opened_by_name:$opened_by_name,
+      opened_at:$opened_at}' >"$record"
+
+  if [ "$code" = agent_not_ready ]; then
+    cat "$record"
+    echo "crew: $name is blocked at startup (often a folder-trust or login prompt) in tab $tab_id." >&2
+    echo "crew: do not answer it yourself; ask the user to review that tab, then run: crew handoff $name" >&2
+    exit 3
+  fi
+
+  send_handoff "$name" || warn "agent started but the handoff was not submitted; retry with: crew handoff $name"
+  cat "$record"
+}
+
+cmd_handoff() {
+  [ $# -eq 1 ] || { usage; exit 2; }
+  local name="$1" record status
+  require_env
+  record="$(load_record "$name")"
+  check_opener "$record" 0
+  status="$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status')" || die "'$name' is not live"
+  case "$status" in idle|done) ;; *) die "'$name' is $status, not ready for its handoff" ;; esac
+  send_handoff "$name" || die "herdr agent prompt failed; the handoff is still saved"
+  echo "crew: handoff sent to $name"
+}
+
+cmd_close() {
+  [ $# -ge 1 ] || { usage; exit 2; }
+  local name="$1"; shift
+  local remove_wt=0 force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --remove-worktree) remove_wt=1; shift ;;
+      --force) force=1; shift ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
+  require_env
+
+  local record tab_id wt_path repo status
+  record="$(load_record "$name")"
+  check_opener "$record" "$force"
+  tab_id="$(jq -r '.tab_id' "$record")"
+  wt_path="$(jq -r '.worktree_path' "$record")"
+  repo="$(jq -r '.repo' "$record")"
+
+  if agent_live "$name"; then
+    status="$(herdr agent get "$name" | jq -r '.result.agent.agent_status')"
+    [ "$status" != working ] || [ "$force" = 1 ] \
+      || die "'$name' is still working; wait for it to finish, or pass --force if the user asked"
+  fi
+
+  if tab_live "$tab_id"; then
+    herdr tab close "$tab_id" >/dev/null || die "herdr tab close $tab_id failed"
+  else
+    warn "tab $tab_id was already closed"
+  fi
+  echo "crew: closed $name (tab $tab_id)"
+
+  if [ "$remove_wt" = 1 ]; then
+    if [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
+      git -C "$repo" worktree remove "$wt_path" \
+        || die "git refused to remove $wt_path (uncommitted changes?); record kept"
+      echo "crew: removed worktree $wt_path (branch kept)"
+    else
+      warn "no worktree recorded for '$name'"
+    fi
+  fi
+
+  rm -f "$record" "$STATE_DIR/$name.handoff"
+}
+
+cmd_list() {
+  command -v jq >/dev/null || die "jq not found in PATH"
+  [ -d "$STATE_DIR" ] || return 0
+  local f tab live
+  for f in "$STATE_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    tab="$(jq -r '.tab_id' "$f")"
+    if command -v herdr >/dev/null && tab_live "$tab"; then live=open; else live=closed; fi
+    jq -r --arg live "$live" \
+      '[.name, .role, (.kind + ":" + .model), .tab_id, $live,
+        ("opened by " + (if .opened_by_name == "" then .opened_by_pane else .opened_by_name end)),
+        .worktree_path] | @tsv' "$f"
+  done
+}
+
+case "${1:-}" in
+  launch) shift; cmd_launch "$@" ;;
+  handoff) shift; cmd_handoff "$@" ;;
+  close) shift; cmd_close "$@" ;;
+  list) shift; cmd_list "$@" ;;
+  -h|--help|help|"") usage ;;
+  *) die "unknown command '$1' (expected launch, handoff, close, or list)" ;;
+esac

@@ -51,7 +51,7 @@ Skills must not assume a particular agent or harness:
 - When a capability may be missing (subagents, web access, a todo list), give a fallback.
 - Scripts in `scripts/` should be self-contained, document their dependencies, and print clear errors.
 
-Exception: the role skills (`picard`, `riker`, `geordi`, `obrien`, `worf`, `worfv2`) are intentionally tied to specific agents, models, Herdr, and Claude Code's `/security-review`, and they link to each other. Keep those specifics; don't make them agent-agnostic unless asked.
+Exception: the crew skills (`crew`, `picard`, `riker`, `geordi`, `obrien`, `worf`) are intentionally tied to specific agents, models, Herdr, and Claude Code's `/security-review`, and they link to each other (including the separately installed `herdr` skill). Model defaults live only in `skills/crew/scripts/crew`. Keep those specifics; don't make them agent-agnostic unless asked.
 
 ## Adding a skill
 
